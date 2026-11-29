@@ -8,7 +8,11 @@ import os
 _raven_headless = os.environ.get("RAVEN_HEADLESS", "0") == "1"
 simulation_app = SimulationApp({
     "headless": _raven_headless,
+    # One vehicle: avoid waking physics workers for each 250 Hz step.
+    "extra_args": ["--/persistent/physics/numThreads=0"],
     "disable_viewport_updates": _raven_headless,
+    # Avoid multi-GPU coordination; Kit selects the GPU that can present on DISPLAY.
+    "multi_gpu": os.environ.get("RAVEN_SIM_MULTI_GPU", "0") == "1",
 })
 
 # Load Pegasus dependencies before importing its Python modules.
@@ -98,6 +102,8 @@ class PegasusApp:
         self.pg = PegasusInterface()
         self.pg._world = World(**self.pg._world_settings)
         self.world = self.pg.world
+        # Physics state is read through tensors; render transforms use Fabric.
+        self.world.get_physics_context().enable_fabric(True)
 
         self.timeline.stop()
 

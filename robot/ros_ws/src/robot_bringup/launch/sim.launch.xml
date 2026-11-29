@@ -2,7 +2,10 @@
   
   <!-- Depth Estimation -->
   <!-- Disparity -->
+  <!-- Bound this small-image CPU workload before TBB sizes its worker pool.
+       Use only CPUs already allowed for this process; no host-wide changes. -->
   <node pkg="stereo_image_proc" exec="disparity_node"
+        launch-prefix="python3 -c 'import os,sys; cpus=sorted(os.sched_getaffinity(0))[:4]; os.sched_setaffinity(0,cpus); print(&quot;Stereo CPU affinity:&quot;,cpus,flush=True); os.execv(sys.argv[1],sys.argv[1:])'"
         namespace="stereo_image_proc">
     <remap from="left/image_rect" to="/$(env ROBOT_NAME)/sensors/front_stereo/left/image_rect" />
     <remap from="left/camera_info" to="/$(env ROBOT_NAME)/sensors/front_stereo/left/camera_info" />

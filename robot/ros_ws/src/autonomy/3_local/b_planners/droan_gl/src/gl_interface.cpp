@@ -1,4 +1,7 @@
 #include <droan_gl/gl_interface.hpp>
+#include <EGL/eglext.h>
+#include <cstring>
+#include <stdexcept>
 
 /**
  * @brief Constructor for GLInterface
@@ -28,6 +31,19 @@ GLInterface::GLInterface(rclcpp::Node *node, tf2_ros::Buffer *tf_buffer)
   current_node = -1;
   fx = -1.;
   look_ahead_valid = false;
+}
+
+GLInterface::~GLInterface()
+{
+  if (egl_display_ != EGL_NO_DISPLAY)
+  {
+    eglMakeCurrent(egl_display_, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+    eglDestroyContext(egl_display_, egl_context_);
+    eglDestroySurface(egl_display_, egl_surface_);
+    eglTerminate(egl_display_);
+  }
+  if (window_)
+    glfwDestroyWindow(window_);
 }
 
 /**
@@ -477,9 +493,19 @@ float GLInterface::gl_toc()
  */
 void GLInterface::initGL(int original_width, int original_height, int downsampled_width, int downsampled_height)
 {
-  if (!glfwInit())
+  // A remote X desktop may offer only llvmpipe, even with NVIDIA GPUs present.
+  // Bind an offscreen EGL device before considering the desktop's GLX context.
+  const auto query_devices = reinterpret_cast<PFNEGLQUERYDEVICESEXTPROC>(
+      eglGetProcAddress("eglQueryDevicesEXT"));
+  const auto get_platform_display = reinterpret_cast<PFNEGLGETPLATFORMDISPLAYEXTPROC>(
+      eglGetProcAddress("eglGetPlatformDisplayEXT"));
+  EGLint device_count = 0;
+  if (query_devices && get_platform_display && query_devices(0, nullptr, &device_count))
   {
-    static const EGLint configAttribs[] = {
+    std::vector<EGLDeviceEXT> devices(device_count);
+    if (!query_devices(device_count, devices.data(), &device_count))
+      device_count = 0;
+    const EGLint config_attribs[] = {
         EGL_SURFACE_TYPE, EGL_PBUFFER_BIT,
         EGL_BLUE_SIZE, 8,
         EGL_GREEN_SIZE, 8,
@@ -487,35 +513,55 @@ void GLInterface::initGL(int original_width, int original_height, int downsample
         EGL_DEPTH_SIZE, 24,
         EGL_RENDERABLE_TYPE, EGL_OPENGL_BIT,
         EGL_NONE};
-
-    static const EGLint pbufferAttribs[] = {
-        EGL_WIDTH,
-        image_width,
-        EGL_HEIGHT,
-        image_height,
-        EGL_NONE,
-    };
-    EGLDisplay eglDpy = eglGetDisplay(EGL_DEFAULT_DISPLAY);
-    EGLint major, minor;
-    eglInitialize(eglDpy, &major, &minor);
-    EGLint numConfigs;
-    EGLConfig eglCfg;
-    eglChooseConfig(eglDpy, configAttribs, &eglCfg, 1, &numConfigs);
-    EGLSurface eglSurf = eglCreatePbufferSurface(eglDpy, eglCfg,
-                                                 pbufferAttribs);
-    eglBindAPI(EGL_OPENGL_API);
-    EGLContext eglCtx = eglCreateContext(eglDpy, eglCfg, EGL_NO_CONTEXT,
-                                         NULL);
-    eglMakeCurrent(eglDpy, eglSurf, eglSurf, eglCtx);
-    if (!gladLoadGLLoader((GLADloadproc)eglGetProcAddress))
-      std::cout << "Failed to initialize GLAD!" << std::endl;
+    const EGLint surface_attribs[] = {EGL_WIDTH, image_width, EGL_HEIGHT, image_height, EGL_NONE};
+    const EGLint context_attribs[] = {
+        EGL_CONTEXT_MAJOR_VERSION, 4, EGL_CONTEXT_MINOR_VERSION, 5, EGL_NONE};
+    for (EGLint i = 0; i < device_count; ++i)
+    {
+      EGLDisplay display = get_platform_display(EGL_PLATFORM_DEVICE_EXT, devices[i], nullptr);
+      if (display == EGL_NO_DISPLAY || !eglInitialize(display, nullptr, nullptr))
+        continue;
+      const char *vendor = eglQueryString(display, EGL_VENDOR);
+      EGLConfig config;
+      EGLint count = 0;
+      if (!vendor || !std::strstr(vendor, "NVIDIA") || !eglBindAPI(EGL_OPENGL_API) ||
+          !eglChooseConfig(display, config_attribs, &config, 1, &count) || count == 0)
+      {
+        eglTerminate(display);
+        continue;
+      }
+      EGLSurface surface = eglCreatePbufferSurface(display, config, surface_attribs);
+      EGLContext context = eglCreateContext(display, config, EGL_NO_CONTEXT, context_attribs);
+      if (surface != EGL_NO_SURFACE && context != EGL_NO_CONTEXT &&
+          eglMakeCurrent(display, surface, surface, context) &&
+          gladLoadGLLoader(reinterpret_cast<GLADloadproc>(eglGetProcAddress)))
+      {
+        egl_display_ = display;
+        egl_surface_ = surface;
+        egl_context_ = context;
+        RCLCPP_INFO(node->get_logger(), "Planner OpenGL: NVIDIA EGL device %d (independent of DISPLAY)", i);
+        break;
+      }
+      eglMakeCurrent(display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+      if (context != EGL_NO_CONTEXT) eglDestroyContext(display, context);
+      if (surface != EGL_NO_SURFACE) eglDestroySurface(display, surface);
+      eglTerminate(display);
+    }
   }
-  else
+  if (egl_context_ == EGL_NO_CONTEXT)
   {
+    RCLCPP_WARN(node->get_logger(), "NVIDIA EGL unavailable; using the desktop OpenGL context (may be software rendered)");
+    if (!glfwInit())
+      throw std::runtime_error("Planner could not initialize NVIDIA EGL or GLFW");
     glfwWindowHint(GLFW_VISIBLE, GLFW_FALSE);
+    glfwWindowHint(GLFW_CONTEXT_VERSION_MAJOR, 4);
+    glfwWindowHint(GLFW_CONTEXT_VERSION_MINOR, 5);
     window_ = glfwCreateWindow(640, 480, "Offscreen", nullptr, nullptr);
+    if (!window_)
+      throw std::runtime_error("Planner could not create an OpenGL 4.5 context");
     glfwMakeContextCurrent(window_);
-    gladLoadGLLoader((GLADloadproc)glfwGetProcAddress);
+    if (!gladLoadGLLoader(reinterpret_cast<GLADloadproc>(glfwGetProcAddress)))
+      throw std::runtime_error("Planner could not load OpenGL functions");
   }
 
   // for(float p = -90.f; p < 90.f + 1.f; p += 5.f){

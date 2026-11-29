@@ -200,9 +200,12 @@ private:
   rclcpp::Node *node;
   tf2_ros::Buffer *tf_buffer;
 
-  bool gl_inited;
+  bool gl_inited = false;
 
-  GLFWwindow *window_;
+  GLFWwindow *window_ = nullptr;
+  EGLDisplay egl_display_ = EGL_NO_DISPLAY;
+  EGLSurface egl_surface_ = EGL_NO_SURFACE;
+  EGLContext egl_context_ = EGL_NO_CONTEXT;
   GLuint horizProg_, vertProg_;
   float fx, fy, cx, cy, baseline;
   int image_width, image_height;
@@ -234,6 +237,7 @@ private:
 
 public:
   GLInterface(rclcpp::Node *node, tf2_ros::Buffer *tf_buffer);
+  ~GLInterface();
   void handle_camera_info(const sensor_msgs::msg::CameraInfo::SharedPtr msg);
   void handle_disparity(const stereo_msgs::msg::DisparityImage::SharedPtr msg);
   void publish_viz(const std_msgs::msg::Header &hdr,
