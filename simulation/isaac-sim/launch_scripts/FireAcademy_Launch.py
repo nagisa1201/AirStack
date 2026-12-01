@@ -10,7 +10,8 @@ simulation_app = SimulationApp({
     "headless": _raven_headless,
     # Explicit physical GPU placement; leave simulation/sensor parameters intact.
     "active_gpu": int(os.environ["RAVEN_SIM_GPU"]) if os.environ.get("RAVEN_SIM_GPU") else None,
-    "physics_gpu": int(os.environ.get("RAVEN_SIM_GPU", "0")),
+    # CUDA_VISIBLE_DEVICES maps the selected physical GPU to CUDA device 0.
+    "physics_gpu": 0 if os.environ.get("CUDA_VISIBLE_DEVICES") else int(os.environ.get("RAVEN_SIM_GPU", "0")),
     # One vehicle: avoid waking physics workers for each 250 Hz step.
     "extra_args": ["--/persistent/physics/numThreads=0"],
     "disable_viewport_updates": _raven_headless,
