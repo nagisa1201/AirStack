@@ -245,7 +245,7 @@ public:
                    rclcpp::Publisher<sensor_msgs::msg::Image>::SharedPtr bg_pub,
                    rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr fg_bg_cloud_pub,
                    rclcpp::Publisher<visualization_msgs::msg::MarkerArray>::SharedPtr marker_pub);
-  void evaluate_trajectories(const airstack_msgs::msg::Odometry &look_ahead, std::vector<TrajectoryPoint> &trajectory_points, tf2::Transform &look_ahead_to_target_tf);
+  bool evaluate_trajectories(const airstack_msgs::msg::Odometry &look_ahead, std::vector<TrajectoryPoint> &trajectory_points, tf2::Transform &look_ahead_to_target_tf);
 
   int get_traj_size();
   void check_gl_error();

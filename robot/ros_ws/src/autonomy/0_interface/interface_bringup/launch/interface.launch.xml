@@ -36,6 +36,8 @@
       <param name="max_velocity" value="3.0" />
       <param name="target_frame" value="base_link" />
       <param name="publish_goal" value="false" />
+      <remap from="/$(env ROBOT_NAME)/global_plan"
+          to="/$(env ROBOT_NAME)/$(env RAVEN_MANUAL_PLAN_SUFFIX global_plan)" />
     </node>
 
     <!-- Converts odometry topic into a TF -->

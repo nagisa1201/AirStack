@@ -10,7 +10,8 @@
         output="screen" if="$(env RAVEN_ENABLE_RANDOM_WALK true)">
         <param from="$(find-pkg-share random_walk_planner)/config/random_walk_config.yaml" />
         <remap from="vdb_map_visualization" to="/$(env ROBOT_NAME)/vdb_mapping/vdb_map_visualization" />
-        <remap from="~/global_plan" to="/$(env ROBOT_NAME)/global_plan" />
+        <!-- Default preserves the shared topic; diagnostic isolation keeps this node running. -->
+        <remap from="~/global_plan" to="/$(env ROBOT_NAME)/$(env RAVEN_RANDOM_WALK_PLAN_SUFFIX global_plan)" />
     </node>
     
 </launch>

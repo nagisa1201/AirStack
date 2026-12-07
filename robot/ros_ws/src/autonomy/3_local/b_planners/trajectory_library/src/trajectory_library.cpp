@@ -375,19 +375,24 @@ bool Trajectory::merge(Trajectory traj, double min_time) {
     if (traj.waypoints.size() == 0) {
         return true;
     }
-    generated_waypoint_times = false;
-
     Trajectory transformed_traj;
     try {
-        transformed_traj = traj.to_frame(frame_id, this->stamp);
+        // The incoming path is expressed in its frame at its own timestamp.
+        transformed_traj = traj.to_frame(frame_id, traj.get_stamp());
     } catch (tf2::TransformException& ex) {
-        std::cout << "Transform exception while merging trajectories: " << ex.what();
+        static rclcpp::Clock log_clock(RCL_STEADY_TIME);
+        RCLCPP_WARN_THROTTLE(rclcpp::get_logger("trajectory_library"), log_clock, 2000,
+            "Trajectory TF rejected %s -> %s at %.9f: %s",
+            traj.get_frame_id().c_str(), frame_id.c_str(),
+            traj.get_stamp().seconds(), ex.what());
+        return false;
     }
     if (transformed_traj.waypoints.size() == 0) {
-        return true;
+        return false;
     }
 
     if (waypoints.size() == 0) {
+        generated_waypoint_times = false;
         waypoints.insert(waypoints.end(), transformed_traj.waypoints.begin(),
                          transformed_traj.waypoints.end());
         return true;
@@ -398,6 +403,7 @@ bool Trajectory::merge(Trajectory traj, double min_time) {
         get_closest_point(transformed_traj.waypoints[0].position());
 
     if (closest_waypoint.get_time() >= min_time) {
+        generated_waypoint_times = false;
         waypoints.erase(waypoints.begin() + wp_index + 1, waypoints.end());
         waypoints.insert(waypoints.end(), transformed_traj.waypoints.begin(),
                          transformed_traj.waypoints.end());

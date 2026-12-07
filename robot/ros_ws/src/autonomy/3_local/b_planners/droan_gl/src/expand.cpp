@@ -184,7 +184,8 @@ private:
     rewind_monitor->publish_vis(rewind_info_pub, rewind_info_frame);
 
     tf2::Transform look_ahead_to_target_tf;
-    gl_interface->evaluate_trajectories(look_ahead, trajectory_points, look_ahead_to_target_tf);
+    if (!gl_interface->evaluate_trajectories(look_ahead, trajectory_points, look_ahead_to_target_tf))
+      return;
     if (trajectory_points.empty())
       return;
 

@@ -564,15 +564,36 @@ void TrajectoryControlNode::set_trajectory_mode(
 
 void TrajectoryControlNode::traj_seg_to_add_callback(
     const airstack_msgs::msg::TrajectoryXYZVYaw::SharedPtr traj) {
-    if (trajectory_mode == airstack_msgs::srv::TrajectoryMode::Request::ADD_SEGMENT)
-        trajectory->merge(Trajectory(this, *traj), virtual_time);
+    if (trajectory_mode != airstack_msgs::srv::TrajectoryMode::Request::ADD_SEGMENT)
+        return;
+
+    static size_t received = 0;
+    static size_t rejected = 0;
+    ++received;
+    if (!trajectory->merge(Trajectory(this, *traj), virtual_time)) {
+        ++rejected;
+        RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 2000,
+            "Trajectory segment rejected: frame=%s stamp=%.9f rejected=%zu received=%zu",
+            traj->header.frame_id.c_str(), rclcpp::Time(traj->header.stamp).seconds(),
+            rejected, received);
+    }
+    RCLCPP_INFO_THROTTLE(get_logger(), *get_clock(), 10000,
+        "Trajectory segments: accepted=%zu rejected=%zu received=%zu",
+        received - rejected, rejected, received);
 }
 
 void TrajectoryControlNode::traj_override_callback(
     const airstack_msgs::msg::TrajectoryXYZVYaw::SharedPtr traj) {
+    // Keep the current trajectory and progress until the replacement is valid.
+    Trajectory replacement(this, target_frame);
+    if (!replacement.merge(Trajectory(this, *traj))) {
+        RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 2000,
+            "Trajectory override rejected: frame=%s stamp=%.9f; keeping current trajectory",
+            traj->header.frame_id.c_str(), rclcpp::Time(traj->header.stamp).seconds());
+        return;
+    }
+    *trajectory = replacement;
     virtual_time = 0;
-    trajectory->clear();
-    trajectory->merge(Trajectory(this, *traj));
 }
 
 void TrajectoryControlNode::odom_callback(const nav_msgs::msg::Odometry::SharedPtr odom) {

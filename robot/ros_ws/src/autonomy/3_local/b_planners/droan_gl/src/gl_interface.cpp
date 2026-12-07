@@ -344,31 +344,53 @@ void GLInterface::publish_viz(const std_msgs::msg::Header &hdr,
  * 
  * Trajectory points contain position, velocity, and counts of seen/unseen/collision nodes.
  */
-void GLInterface::evaluate_trajectories(const airstack_msgs::msg::Odometry &look_ahead, std::vector<TrajectoryPoint> &trajectory_points, tf2::Transform &look_ahead_to_target_tf)
+bool GLInterface::evaluate_trajectories(const airstack_msgs::msg::Odometry &look_ahead, std::vector<TrajectoryPoint> &trajectory_points, tf2::Transform &look_ahead_to_target_tf)
 {
+  trajectory_points.clear();
+  look_ahead_to_target_tf.setIdentity();
   if (!gl_inited)
-    return;
+  {
+    RCLCPP_WARN_THROTTLE(node->get_logger(), *node->get_clock(), 2000,
+                        "Trajectory evaluation skipped: OpenGL not initialized");
+    return false;
+  }
 
-  // transform look ahead
   airstack_msgs::msg::Odometry look_ahead_odom;
-  if (!tflib::transform_odometry(tf_buffer, look_ahead, look_ahead_frame, look_ahead_frame, &look_ahead_odom))
-    return;
   tf2::Stamped<tf2::Transform> look_ahead_tf;
+  const char *tf_stage = "look-ahead odometry";
   try
   {
+    look_ahead_odom = tflib::transform_odometry(
+        tf_buffer, look_ahead, look_ahead_frame, look_ahead_frame);
+    tf_stage = "look-ahead to target";
     geometry_msgs::msg::TransformStamped t;
     t = tf_buffer->lookupTransform(target_frame, look_ahead_frame,
                                    look_ahead_odom.header.stamp, rclcpp::Duration::from_seconds(0.1));
     tf2::fromMsg(t, look_ahead_tf);
   }
-  catch (tf2::TransformException &ex)
+  catch (const tf2::TransformException &ex)
   {
-    RCLCPP_ERROR_STREAM(node->get_logger(), "Transform exception in render_spheres: " << ex.what());
-    return;
+    RCLCPP_WARN_THROTTLE(node->get_logger(), *node->get_clock(), 2000,
+        "Trajectory evaluation TF failed at %s: stamp=%.9f input=%s child=%s look_ahead=%s target=%s: %s",
+        tf_stage, rclcpp::Time(look_ahead.header.stamp).seconds(),
+        look_ahead.header.frame_id.c_str(), look_ahead.child_frame_id.c_str(),
+        look_ahead_frame.c_str(), target_frame.c_str(), ex.what());
+    return false;
   }
-  look_ahead_to_target_tf = look_ahead_tf.inverse();
+
+  auto gpu_ok = [&](const char *stage, bool operation_ok = true) {
+    const GLenum error = glGetError();
+    if (operation_ok && error == GL_NO_ERROR)
+      return true;
+    RCLCPP_WARN_THROTTLE(node->get_logger(), *node->get_clock(), 2000,
+        "Trajectory evaluation GPU failed at %s: stamp=%.9f operation_ok=%d GL_error=0x%x",
+        stage, rclcpp::Time(look_ahead.header.stamp).seconds(), operation_ok, error);
+    return false;
+  };
 
   glMemoryBarrier(GL_ALL_BARRIER_BITS);
+  if (!gpu_ok("before trajectory generation"))
+    return false;
 
   // trajectory generation
   glUseProgram(traj_shader);
@@ -377,8 +399,14 @@ void GLInterface::evaluate_trajectories(const airstack_msgs::msg::Odometry &look
   State *ptr = (State *)glMapBufferRange(GL_UNIFORM_BUFFER, 0, sizeof(State),
                                          GL_MAP_WRITE_BIT | GL_MAP_INVALIDATE_BUFFER_BIT);
 
+  if (!gpu_ok("state buffer mapping", ptr != nullptr))
+  {
+    if (ptr) glUnmapBuffer(GL_UNIFORM_BUFFER);
+    return false;
+  }
   *ptr = State(look_ahead_odom);
-  glUnmapBuffer(GL_UNIFORM_BUFFER);
+  if (!gpu_ok("state upload", glUnmapBuffer(GL_UNIFORM_BUFFER) == GL_TRUE))
+    return false;
 
   glBindBufferBase(GL_UNIFORM_BUFFER, 0, common_ubo);
   glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 1, params_ssbo);
@@ -391,6 +419,8 @@ void GLInterface::evaluate_trajectories(const airstack_msgs::msg::Odometry &look
   iteration++;
   // RCLCPP_INFO_STREAM(node->get_logger(), "iteration: " << iteration << " TRAJ GEN TIMING: " << traj_gen_elapsed);
   glMemoryBarrier(GL_ALL_BARRIER_BITS);
+  if (!gpu_ok("trajectory generation"))
+    return false;
 
   // collision checking
   glUseProgram(collision_shader);
@@ -403,9 +433,15 @@ void GLInterface::evaluate_trajectories(const airstack_msgs::msg::Odometry &look
   mat4 *transform_ptr = (mat4 *)glMapBufferRange(GL_SHADER_STORAGE_BUFFER, 0,
                                                  graph_nodes * sizeof(mat4),
                                                  GL_MAP_WRITE_BIT | GL_MAP_INVALIDATE_BUFFER_BIT);
+  if (!gpu_ok("transform buffer mapping", transform_ptr != nullptr))
+  {
+    if (transform_ptr) glUnmapBuffer(GL_SHADER_STORAGE_BUFFER);
+    return false;
+  }
   for (int i = 0; i < std::min(graph_nodes, (int)graph.size()); i++)
     transform_ptr[graph[i].fg_index / 2] = mat4(graph[i].tf.inverse());
-  glUnmapBuffer(GL_SHADER_STORAGE_BUFFER);
+  if (!gpu_ok("transform upload", glUnmapBuffer(GL_SHADER_STORAGE_BUFFER) == GL_TRUE))
+    return false;
 
   mat4 look_ahead_mat4(look_ahead_tf);
   glUniformMatrix4fv(glGetUniformLocation(collision_shader, "state_tf"), 1, GL_FALSE, (float *)&look_ahead_mat4);
@@ -418,13 +454,25 @@ void GLInterface::evaluate_trajectories(const airstack_msgs::msg::Odometry &look
   float traj_collision_check_elapsed = gl_toc();
   // RCLCPP_INFO_STREAM(node->get_logger(), "TRAJ COLLISION CHECK TIMING: " << traj_collision_check_elapsed);
   glMemoryBarrier(GL_ALL_BARRIER_BITS);
+  if (!gpu_ok("collision checking"))
+    return false;
 
   // trajectory visualization
   glBindBuffer(GL_SHADER_STORAGE_BUFFER, traj_ssbo);
   TrajectoryPoint *output_data = (TrajectoryPoint *)glMapBuffer(GL_SHADER_STORAGE_BUFFER, GL_READ_ONLY);
-  trajectory_points.resize(traj_params.size() * get_traj_size());
-  memcpy(trajectory_points.data(), output_data, trajectory_points.size() * sizeof(TrajectoryPoint));
-  glUnmapBuffer(GL_SHADER_STORAGE_BUFFER);
+  if (!gpu_ok("trajectory readback mapping", output_data != nullptr))
+  {
+    if (output_data) glUnmapBuffer(GL_SHADER_STORAGE_BUFFER);
+    return false;
+  }
+  std::vector<TrajectoryPoint> current_points(traj_params.size() * get_traj_size());
+  memcpy(current_points.data(), output_data, current_points.size() * sizeof(TrajectoryPoint));
+  if (!gpu_ok("trajectory readback", glUnmapBuffer(GL_SHADER_STORAGE_BUFFER) == GL_TRUE))
+    return false;
+
+  trajectory_points.swap(current_points);
+  look_ahead_to_target_tf = look_ahead_tf.inverse();
+  return true;
 }
 
 /**
