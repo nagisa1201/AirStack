@@ -21,9 +21,8 @@ const float PI = 3.14159265358979323846;
 
 void main() {
   ivec2 coord = ivec2(gl_GlobalInvocationID.xy);
-  ivec2 size = imageSize(disparityIn);
-  if (coord.x >= size.x*downsample_scale || coord.y >= size.y*downsample_scale) return;
-  //if (coord.x >= size.x || coord.y >= size.y) return;
+  ivec2 size = imageSize(fgHoriz);
+  if (coord.x >= size.x || coord.y >= size.y) return;
 
   ivec2 in_coord = downsample_scale*coord;
   float center = is_fg ? 0.f : 100000.f;
@@ -53,7 +52,10 @@ void main() {
   float Zc = center_depth;
   float Xc = a_0*Zc;
   
-  for (int dx = -radius; dx <= radius; ++dx) {
+  // Only visit pixels in the actual downsampled output image.
+  int dx_min = max(-radius, -coord.x);
+  int dx_max = min(radius, size.x - 1 - coord.x);
+  for (int dx = dx_min; dx <= dx_max; ++dx) {
     ivec2 p = coord + ivec2(dx, 0);
     if (p.x < 0 || p.x >= size.x) continue;
 

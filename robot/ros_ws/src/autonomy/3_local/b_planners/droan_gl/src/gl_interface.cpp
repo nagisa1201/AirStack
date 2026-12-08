@@ -2,6 +2,73 @@
 #include <EGL/eglext.h>
 #include <cstring>
 #include <stdexcept>
+#include <cstdlib>
+#include <cstdint>
+#include <sstream>
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <limits.h>
+#include <unistd.h>
+
+namespace {
+std::string planner_gpu_pci;
+
+[[noreturn]] void planner_gpu_fault(rclcpp::Node *node, const std::string &detail)
+{
+  const char *requested = std::getenv("RAVEN_PLANNER_GPU_PCI");
+  std::ostringstream message;
+  message << "PLANNER_GPU_FAULT pid=" << getpid()
+          << " requested_pci=" << (requested ? requested : "unset")
+          << " actual_pci=" << (planner_gpu_pci.empty() ? "unbound" : planner_gpu_pci)
+          << " " << detail;
+  RCLCPP_FATAL(node->get_logger(), "%s", message.str().c_str());
+  // Stop this process: a reset or corrupt readback cannot produce fresh paths.
+  throw std::runtime_error(message.str());
+}
+
+std::string canonical_pci(const std::string &value)
+{
+  unsigned domain, bus, device, function;
+  int consumed = 0;
+  if (std::sscanf(value.c_str(), "%x:%x:%x.%x%n", &domain, &bus, &device,
+                  &function, &consumed) != 4 || consumed != static_cast<int>(value.size()) ||
+      domain > 0xffff || bus > 0xff || device > 0x1f || function > 7)
+    return {};
+  char result[32];
+  std::snprintf(result, sizeof(result), "%04x:%02x:%02x.%x", domain, bus, device, function);
+  return result;
+}
+
+std::string render_node_pci(const char *render_node)
+{
+  if (!render_node)
+    return {};
+  const std::string path(render_node);
+  const std::string name = path.substr(path.find_last_of('/') + 1);
+  if (name.compare(0, 7, "renderD") != 0)
+    return {};
+  char resolved[PATH_MAX];
+  if (!realpath(("/sys/class/drm/" + name + "/device").c_str(), resolved))
+    return {};
+  const std::string device(resolved);
+  return canonical_pci(device.substr(device.find_last_of('/') + 1));
+}
+
+void require_gpu_ok(rclcpp::Node *node, const char *stage, bool operation_ok = true)
+{
+  if (!glGetGraphicsResetStatus)
+    planner_gpu_fault(node, std::string("stage=") + stage + " reset_status_unavailable");
+  const GLenum reset = glGetGraphicsResetStatus();
+  const GLenum error = glGetError();
+  if (!operation_ok || reset != GL_NO_ERROR || error != GL_NO_ERROR) {
+    std::ostringstream detail;
+    detail << "stage=" << stage << " operation_ok=" << operation_ok
+           << " reset_status=0x" << std::hex << reset << " GL_error=0x" << error;
+    planner_gpu_fault(node, detail.str());
+  }
+}
+}  // namespace
 
 /**
  * @brief Constructor for GLInterface
@@ -90,6 +157,7 @@ void GLInterface::handle_disparity(const stereo_msgs::msg::DisparityImage::Share
 {
   if (!gl_inited)
     return;
+  require_gpu_ok(node, "before_disparity_expansion");
   static std::vector<float> times;
   int times_limit = 10;
 
@@ -213,6 +281,7 @@ void GLInterface::handle_disparity(const stereo_msgs::msg::DisparityImage::Share
   // RCLCPP_INFO(node->get_logger(), "iteration: %d h v times: %.3f ms, %.3f ms, %.3f ms, %.3f ms, %.3f ms, %.3f ms",
   //       iteration, fg_horizontal_elapsed, fg_vertical_elapsed, bg_horizontal_elapsed, bg_vertical_elapsed, total_time, average_time);
   glMemoryBarrier(GL_ALL_BARRIER_BITS);
+  require_gpu_ok(node, "disparity_expansion");
 }
 
 /**
@@ -241,6 +310,7 @@ void GLInterface::publish_viz(const std_msgs::msg::Header &hdr,
   std::vector<float> data(image_width * image_height * total_layers);
   glBindTexture(GL_TEXTURE_2D_ARRAY, fgFinal);
   glGetTexImage(GL_TEXTURE_2D_ARRAY, 0, GL_RED_INTEGER, GL_INT, data.data());
+  require_gpu_ok(node, "disparity_visualization_readback");
 
   for (int i = 0; i < graph.size(); i++)
   {
@@ -379,13 +449,8 @@ bool GLInterface::evaluate_trajectories(const airstack_msgs::msg::Odometry &look
   }
 
   auto gpu_ok = [&](const char *stage, bool operation_ok = true) {
-    const GLenum error = glGetError();
-    if (operation_ok && error == GL_NO_ERROR)
-      return true;
-    RCLCPP_WARN_THROTTLE(node->get_logger(), *node->get_clock(), 2000,
-        "Trajectory evaluation GPU failed at %s: stamp=%.9f operation_ok=%d GL_error=0x%x",
-        stage, rclcpp::Time(look_ahead.header.stamp).seconds(), operation_ok, error);
-    return false;
+    require_gpu_ok(node, stage, operation_ok);
+    return true;
   };
 
   glMemoryBarrier(GL_ALL_BARRIER_BITS);
@@ -421,6 +486,17 @@ bool GLInterface::evaluate_trajectories(const airstack_msgs::msg::Odometry &look
   glMemoryBarrier(GL_ALL_BARRIER_BITS);
   if (!gpu_ok("trajectory generation"))
     return false;
+
+  // Opt-in observation only: do not use these checks to accept/reject a trajectory.
+  static const bool origin_diagnostics = std::getenv("RAVEN_PLANNER_DIAGNOSTICS") &&
+      std::strcmp(std::getenv("RAVEN_PLANNER_DIAGNOSTICS"), "1") == 0;
+  TrajectoryPoint generation_first{};
+  GLenum diagnostic_read_error = GL_NO_ERROR;
+  if (origin_diagnostics) {
+    glBindBuffer(GL_SHADER_STORAGE_BUFFER, traj_ssbo);
+    glGetBufferSubData(GL_SHADER_STORAGE_BUFFER, 0, sizeof(generation_first), &generation_first);
+    require_gpu_ok(node, "diagnostic_generation_readback");
+  }
 
   // collision checking
   glUseProgram(collision_shader);
@@ -470,6 +546,115 @@ bool GLInterface::evaluate_trajectories(const airstack_msgs::msg::Odometry &look
   if (!gpu_ok("trajectory readback", glUnmapBuffer(GL_SHADER_STORAGE_BUFFER) == GL_TRUE))
     return false;
 
+  // Validate execution only: do not replace or adjust any GPU trajectory value.
+  // Every candidate has its own desired velocity; check all first points after
+  // the collision shader's map transform, using the same float state and matrix.
+  const State cpu_state(look_ahead_odom);
+  const float step = static_cast<float>(dt);
+  const float *matrix = look_ahead_mat4.data;
+  for (size_t candidate = 0; candidate < traj_params.size(); ++candidate) {
+    float pos[3] = {cpu_state.pos.x, cpu_state.pos.y, cpu_state.pos.z};
+    float vel[3] = {cpu_state.vel.x, cpu_state.vel.y, cpu_state.vel.z};
+    float acc[3] = {cpu_state.acc.x, cpu_state.acc.y, cpu_state.acc.z};
+    float jerk[3] = {cpu_state.jerk.x, cpu_state.jerk.y, cpu_state.jerk.z};
+    double magnitude[3];
+    for (int axis = 0; axis < 3; ++axis) {
+      const float desired = traj_params[candidate].vel_desired[axis];
+      // Absolute forward-operation scale, including cancellation before clamp.
+      const double snap_scale = 8.165 * (std::abs(vel[axis]) + std::abs(desired)) +
+          8.1096 * std::abs(acc[axis]) + 4.027 * std::abs(jerk[axis]);
+      const double h = std::abs(step);
+      magnitude[axis] = std::abs(pos[axis]) + h * (std::abs(vel[axis]) +
+          h * (std::abs(acc[axis]) + h * (std::abs(jerk[axis]) + h * snap_scale)));
+      float snap = -8.165f * (vel[axis] - desired) -
+                   8.1096f * acc[axis] - 4.027f * jerk[axis];
+      snap = std::max(-100.f, std::min(100.f, snap));
+      jerk[axis] += snap * step; acc[axis] += jerk[axis] * step;
+      vel[axis] += acc[axis] * step; pos[axis] += vel[axis] * step;
+    }
+    const TrajectoryPoint &point = current_points[candidate * get_traj_size()];
+    const float actual[3] = {point.v1.x, point.v1.y, point.v1.z};
+    for (int axis = 0; axis < 3; ++axis) {
+      double expected = matrix[12 + axis];
+      double scale_bound = std::abs(matrix[12 + axis]);
+      for (int component = 0; component < 3; ++component) {
+        expected += static_cast<double>(matrix[component * 4 + axis]) * pos[component];
+        scale_bound += std::abs(matrix[component * 4 + axis]) * magnitude[component];
+      }
+      // Float32 CPU/GPU arithmetic and FMA may round differently. 64 epsilon
+      // covers the short integration + matrix operation chain, scaled by its
+      // absolute terms; this is not a navigation-distance acceptance tolerance.
+      const double roundoff_bound = 64. * std::numeric_limits<float>::epsilon() *
+                                    std::max(1., scale_bound);
+      if (!std::isfinite(actual[axis]) || !std::isfinite(expected) ||
+          !std::isfinite(roundoff_bound) || std::abs(actual[axis] - expected) > roundoff_bound) {
+        std::ostringstream detail;
+        detail.precision(17);
+        detail << "stage=trajectory_origin_consistency stamp="
+               << rclcpp::Time(look_ahead.header.stamp).seconds()
+               << " candidate=" << candidate << "/" << traj_params.size()
+               << " axis=" << axis << " expected=" << expected << " actual=" << actual[axis]
+               << " roundoff_bound=" << roundoff_bound;
+        planner_gpu_fault(node, detail.str());
+      }
+    }
+  }
+
+  if (origin_diagnostics && !traj_params.empty() && !current_points.empty()) {
+    State cpu(look_ahead_odom);
+    float pos[3] = {cpu.pos.x, cpu.pos.y, cpu.pos.z};
+    float vel[3] = {cpu.vel.x, cpu.vel.y, cpu.vel.z};
+    float acc[3] = {cpu.acc.x, cpu.acc.y, cpu.acc.z};
+    float jerk[3] = {cpu.jerk.x, cpu.jerk.y, cpu.jerk.z};
+    for (int axis = 0; axis < 3; ++axis) {
+      float snap = -8.165f * (vel[axis] - traj_params[0].vel_desired[axis]) -
+                   8.1096f * acc[axis] - 4.027f * jerk[axis];
+      snap = std::max(-100.f, std::min(100.f, snap));
+      jerk[axis] += snap * dt; acc[axis] += jerk[axis] * dt;
+      vel[axis] += acc[axis] * dt; pos[axis] += vel[axis] * dt;
+    }
+    tf2::Vector3 expected_first(pos[0], pos[1], pos[2]);
+    tf2::Vector3 generated_first(generation_first.x(), generation_first.y(), generation_first.z());
+    tf2::Vector3 map_first(current_points[0].x(), current_points[0].y(), current_points[0].z());
+    tf2::Vector3 expected_map_first = look_ahead_tf * generated_first;
+    const double generation_error = (generated_first - expected_first).length();
+    const double collision_error = (map_first - expected_map_first).length();
+    const bool abnormal = diagnostic_read_error != GL_NO_ERROR ||
+        !std::isfinite(generation_error) || !std::isfinite(collision_error) ||
+        generation_error > 1e-3 || collision_error > 1e-3;
+    static double last_diagnostic_time = -1e30;
+    const double diagnostic_time = node->get_clock()->now().seconds();
+    if (diagnostic_time < last_diagnostic_time ||
+        diagnostic_time - last_diagnostic_time >= (abnormal ? 1.0 : 5.0)) {
+      last_diagnostic_time = diagnostic_time;
+      std::uint64_t output_hash = UINT64_C(14695981039346656037);
+      const auto *bytes = reinterpret_cast<const unsigned char *>(current_points.data());
+      for (size_t i = 0; i < current_points.size() * sizeof(TrajectoryPoint); ++i)
+        output_hash = (output_hash ^ bytes[i]) * UINT64_C(1099511628211);
+      std::ostringstream report; report.precision(9);
+      report << "PlannerOriginDiag stamp=" << rclcpp::Time(look_ahead.header.stamp).seconds()
+             << " input_frame=" << look_ahead.header.frame_id << " target_frame=" << target_frame;
+      auto xyz = [&](const char *label, const tf2::Vector3 &v) {
+        report << " " << label << "=(" << v.x() << "," << v.y() << "," << v.z() << ")";
+      };
+      xyz("input_pose", tf2::Vector3(look_ahead.pose.position.x, look_ahead.pose.position.y, look_ahead.pose.position.z));
+      xyz("cpu_pos", tf2::Vector3(cpu.pos.x, cpu.pos.y, cpu.pos.z));
+      xyz("cpu_vel", tf2::Vector3(cpu.vel.x, cpu.vel.y, cpu.vel.z));
+      xyz("cpu_acc", tf2::Vector3(cpu.acc.x, cpu.acc.y, cpu.acc.z));
+      xyz("cpu_jerk", tf2::Vector3(cpu.jerk.x, cpu.jerk.y, cpu.jerk.z));
+      xyz("tf_translation", look_ahead_tf.getOrigin());
+      const tf2::Quaternion q = look_ahead_tf.getRotation();
+      report << " tf_xyzw=(" << q.x() << "," << q.y() << "," << q.z() << "," << q.w() << ")";
+      xyz("cpu_expected_first", expected_first); xyz("gpu_generated_first", generated_first);
+      xyz("expected_map_first", expected_map_first); xyz("gpu_map_first", map_first);
+      report << " generation_error_m=" << generation_error << " collision_error_m=" << collision_error
+             << " diagnostic_GL_error=" << diagnostic_read_error << " output_count=" << current_points.size()
+             << " output_hash=" << std::hex << output_hash;
+      if (abnormal) RCLCPP_WARN_STREAM(node->get_logger(), report.str());
+      else RCLCPP_INFO_STREAM(node->get_logger(), report.str());
+    }
+  }
+
   trajectory_points.swap(current_points);
   look_ahead_to_target_tf = look_ahead_tf.inverse();
   return true;
@@ -507,6 +692,7 @@ void GLInterface::check_gl_error()
  */
 void GLInterface::gl_tic()
 {
+  require_gpu_ok(node, "before_timed_dispatch");
   glBeginQuery(GL_TIME_ELAPSED, elapsed_query);
 }
 
@@ -519,8 +705,10 @@ void GLInterface::gl_tic()
 float GLInterface::gl_toc()
 {
   glEndQuery(GL_TIME_ELAPSED);
+  require_gpu_ok(node, "before_timing_readback");
   GLuint64 elapsed_ns = 0;
   glGetQueryObjectui64v(elapsed_query, GL_QUERY_RESULT, &elapsed_ns);
+  require_gpu_ok(node, "timing_readback");
   float elapsed_ms = elapsed_ns / 1e6;
   return elapsed_ms;
 }
@@ -541,14 +729,24 @@ float GLInterface::gl_toc()
  */
 void GLInterface::initGL(int original_width, int original_height, int downsampled_width, int downsampled_height)
 {
-  // A remote X desktop may offer only llvmpipe, even with NVIDIA GPUs present.
-  // Bind an offscreen EGL device before considering the desktop's GLX context.
+  // CUDA_VISIBLE_DEVICES does not constrain EGL device enumeration. Match the
+  // launcher's chosen physical PCI device through the DRM render-node mapping.
+  const char *requested_env = std::getenv("RAVEN_PLANNER_GPU_PCI");
+  const std::string requested_pci = canonical_pci(requested_env ? requested_env : "");
+  if (requested_env && requested_pci.empty())
+    planner_gpu_fault(node, "stage=EGL_binding invalid_RAVEN_PLANNER_GPU_PCI");
+  if (!requested_env)
+    RCLCPP_WARN(node->get_logger(), "No planner GPU PCI requested; selecting the first usable NVIDIA EGL device");
   const auto query_devices = reinterpret_cast<PFNEGLQUERYDEVICESEXTPROC>(
       eglGetProcAddress("eglQueryDevicesEXT"));
+  const auto query_device_string = reinterpret_cast<PFNEGLQUERYDEVICESTRINGEXTPROC>(
+      eglGetProcAddress("eglQueryDeviceStringEXT"));
   const auto get_platform_display = reinterpret_cast<PFNEGLGETPLATFORMDISPLAYEXTPROC>(
       eglGetProcAddress("eglGetPlatformDisplayEXT"));
   EGLint device_count = 0;
-  if (query_devices && get_platform_display && query_devices(0, nullptr, &device_count))
+  EGLint last_egl_error = EGL_SUCCESS;
+  if (query_devices && query_device_string && get_platform_display &&
+      query_devices(0, nullptr, &device_count))
   {
     std::vector<EGLDeviceEXT> devices(device_count);
     if (!query_devices(device_count, devices.data(), &device_count))
@@ -563,18 +761,28 @@ void GLInterface::initGL(int original_width, int original_height, int downsample
         EGL_NONE};
     const EGLint surface_attribs[] = {EGL_WIDTH, image_width, EGL_HEIGHT, image_height, EGL_NONE};
     const EGLint context_attribs[] = {
-        EGL_CONTEXT_MAJOR_VERSION, 4, EGL_CONTEXT_MINOR_VERSION, 5, EGL_NONE};
+        EGL_CONTEXT_MAJOR_VERSION, 4, EGL_CONTEXT_MINOR_VERSION, 5,
+        EGL_CONTEXT_FLAGS_KHR, EGL_CONTEXT_OPENGL_ROBUST_ACCESS_BIT_KHR,
+        EGL_CONTEXT_OPENGL_RESET_NOTIFICATION_STRATEGY_KHR, EGL_LOSE_CONTEXT_ON_RESET_KHR,
+        EGL_NONE};
     for (EGLint i = 0; i < device_count; ++i)
     {
-      EGLDisplay display = get_platform_display(EGL_PLATFORM_DEVICE_EXT, devices[i], nullptr);
-      if (display == EGL_NO_DISPLAY || !eglInitialize(display, nullptr, nullptr))
+      const char *render_node = query_device_string(devices[i], EGL_DRM_RENDER_NODE_FILE_EXT);
+      const std::string actual_pci = render_node_pci(render_node);
+      if (requested_env && actual_pci != requested_pci)
         continue;
+      EGLDisplay display = get_platform_display(EGL_PLATFORM_DEVICE_EXT, devices[i], nullptr);
+      if (display == EGL_NO_DISPLAY || !eglInitialize(display, nullptr, nullptr)) {
+        last_egl_error = eglGetError();
+        continue;
+      }
       const char *vendor = eglQueryString(display, EGL_VENDOR);
       EGLConfig config;
       EGLint count = 0;
       if (!vendor || !std::strstr(vendor, "NVIDIA") || !eglBindAPI(EGL_OPENGL_API) ||
           !eglChooseConfig(display, config_attribs, &config, 1, &count) || count == 0)
       {
+        last_egl_error = eglGetError();
         eglTerminate(display);
         continue;
       }
@@ -587,9 +795,20 @@ void GLInterface::initGL(int original_width, int original_height, int downsample
         egl_display_ = display;
         egl_surface_ = surface;
         egl_context_ = context;
-        RCLCPP_INFO(node->get_logger(), "Planner OpenGL: NVIDIA EGL device %d (independent of DISPLAY)", i);
+        planner_gpu_pci = actual_pci;
+        GLint reset_strategy = GL_NO_RESET_NOTIFICATION;
+        glGetIntegerv(GL_RESET_NOTIFICATION_STRATEGY, &reset_strategy);
+        require_gpu_ok(node, "EGL_context_setup");
+        if (reset_strategy != GL_LOSE_CONTEXT_ON_RESET)
+          planner_gpu_fault(node, "stage=EGL_context_setup reset_notification_not_enabled");
+        RCLCPP_INFO(node->get_logger(),
+            "PLANNER_GPU_BOUND requested_pci=%s actual_pci=%s render_node=%s renderer=%s",
+            requested_env ? requested_pci.c_str() : "unset",
+            actual_pci.empty() ? "unknown" : actual_pci.c_str(), render_node ? render_node : "unknown",
+            reinterpret_cast<const char *>(glGetString(GL_RENDERER)));
         break;
       }
+      last_egl_error = eglGetError();
       eglMakeCurrent(display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
       if (context != EGL_NO_CONTEXT) eglDestroyContext(display, context);
       if (surface != EGL_NO_SURFACE) eglDestroySurface(display, surface);
@@ -598,18 +817,10 @@ void GLInterface::initGL(int original_width, int original_height, int downsample
   }
   if (egl_context_ == EGL_NO_CONTEXT)
   {
-    RCLCPP_WARN(node->get_logger(), "NVIDIA EGL unavailable; using the desktop OpenGL context (may be software rendered)");
-    if (!glfwInit())
-      throw std::runtime_error("Planner could not initialize NVIDIA EGL or GLFW");
-    glfwWindowHint(GLFW_VISIBLE, GLFW_FALSE);
-    glfwWindowHint(GLFW_CONTEXT_VERSION_MAJOR, 4);
-    glfwWindowHint(GLFW_CONTEXT_VERSION_MINOR, 5);
-    window_ = glfwCreateWindow(640, 480, "Offscreen", nullptr, nullptr);
-    if (!window_)
-      throw std::runtime_error("Planner could not create an OpenGL 4.5 context");
-    glfwMakeContextCurrent(window_);
-    if (!gladLoadGLLoader(reinterpret_cast<GLADloadproc>(glfwGetProcAddress)))
-      throw std::runtime_error("Planner could not load OpenGL functions");
+    std::ostringstream detail;
+    detail << "stage=EGL_binding target_unavailable_or_robust_context_failed devices="
+           << device_count << " EGL_error=0x" << std::hex << last_egl_error;
+    planner_gpu_fault(node, detail.str());
   }
 
   // for(float p = -90.f; p < 90.f + 1.f; p += 5.f){
@@ -761,6 +972,7 @@ void GLInterface::initGL(int original_width, int original_height, int downsample
   glBindBuffer(GL_UNIFORM_BUFFER, collision_info_ubo);
   glBufferData(GL_UNIFORM_BUFFER, sizeof(CollisionInfo), nullptr, GL_DYNAMIC_DRAW);
 
+  require_gpu_ok(node, "OpenGL_resource_initialization");
   gl_inited = true;
 }
 

@@ -61,6 +61,9 @@ void main() {
 
   int ymin = int(floor(vc - rv*sqrt(1. - ((float(coord.x) - uc)*(float(coord.x) - uc))/(ru*ru))));
   int ymax = int(ceil(vc + rv*sqrt(1. - ((float(coord.x) - uc)*(float(coord.x) - uc))/(ru*ru))));
+  // Preserve inclusive valid rows without iterating discarded off-image rows.
+  ymin = max(ymin, 0);
+  ymax = min(ymax, size.y - 1);
   for (int y = ymin; y <= ymax; ++y) {
     ivec3 p = ivec3(coord.x, y, layer);
   //for (int dy = -radius; dy <= radius; ++dy) {
