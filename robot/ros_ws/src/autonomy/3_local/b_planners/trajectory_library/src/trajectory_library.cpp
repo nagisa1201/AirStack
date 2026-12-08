@@ -414,8 +414,22 @@ bool Trajectory::merge(Trajectory traj, double min_time) {
         return true;
     }
 
-    std::cout << "COULDN'T MERGE BECAUSE OF min_time: " << closest_waypoint.get_time() << " "
-              << min_time;
+    static rclcpp::Clock merge_log_clock(RCL_STEADY_TIME);
+    RCLCPP_WARN_THROTTLE(rclcpp::get_logger("trajectory_library"), merge_log_clock, 2000,
+        "Trajectory merge min_time rejected: closest=%.17g min=%.17g gap=%.17g duration=%.17g "
+        "valid=%d times_generated=%d index=%zu count=%zu stamp=%.9f "
+        "first=(%.17g,%.17g,%.17g) closest_xyz=(%.17g,%.17g,%.17g) "
+        "tail=(%.17g,%.17g,%.17g) first_to_tail=%.17g first_to_projection=%.17g",
+        closest_waypoint.get_time(), min_time, min_time - closest_waypoint.get_time(),
+        waypoints.back().get_time(), valid, generated_waypoint_times, wp_index, waypoints.size(),
+        traj.get_stamp().seconds(),
+        transformed_traj.waypoints.front().position().x(),
+        transformed_traj.waypoints.front().position().y(),
+        transformed_traj.waypoints.front().position().z(),
+        closest_waypoint.position().x(), closest_waypoint.position().y(), closest_waypoint.position().z(),
+        waypoints.back().position().x(), waypoints.back().position().y(), waypoints.back().position().z(),
+        transformed_traj.waypoints.front().position().distance(waypoints.back().position()),
+        transformed_traj.waypoints.front().position().distance(closest_waypoint.position()));
     return false;
 }
 
